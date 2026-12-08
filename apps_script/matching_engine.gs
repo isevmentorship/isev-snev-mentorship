@@ -20,10 +20,16 @@
    - New applications arrive with a blank status (= "submitted").
    - The committee reviews each row and sets status to `accepted`
      (or `declined` / `withdrawn`). Only accepted applicants are matched.
-   - The engine assigns each mentee ONE best-fit mentor per run (earlier
-     applicants keep a contested mentor unless a later mentee beats their
-     fit by more than seniority_buffer_pct). Pairs land in `Proposed
-     Matches` as `proposed`.
+   - The engine cross-optimizes the whole pool each run: every mentee gets
+     at most ONE mentor, every mentor takes at most min(mentor_slots, 2)
+     mentees, and the assignment maximizes total fit across all pairs
+     (exact-score ties go to the earlier applicant). Pairs land in
+     `Proposed Matches` as `proposed` - one unique row per mentee.
+   - Unmatched mentees get ONE `held-below-threshold` row (their best
+     remaining option, also slot-respecting) with `below_by_pts` showing
+     how many points short of the threshold it is.
+   - Everyone accepted but left without a fresh pair also gets an
+     `unmatched` row with the reason, so the tab reports the whole pool.
    - While `auto_send_compacts` is FALSE (review period), the committee
      sets each pair to `admin-approved` by hand; compacts then go out
      automatically. Set it TRUE and fresh pairs are approved + compacted
@@ -34,7 +40,7 @@
      park as `unresponsive`.
    - Mentor capacity: a mentor stays in the pool until their count of
      matches in status {admin-approved, compact-sent, compact-signed,
-     active} reaches their `mentor_slots`.
+     active} reaches their `mentor_slots` (capped program-wide at 2).
    ============================================================ */
 
 const APPLICATIONS_SHEET_INDEX = 0; // applications must stay the first tab
@@ -90,7 +96,7 @@ const APPLICANT_STATUS_OPTIONS = [
 const MATCH_STATUS_OPTIONS = [
   'proposed', 'admin-approved', 'compact-sent',
   'compact-signed', 'active', 'completed', 'terminated-early',
-  'declined', 'expired', 'held-below-threshold'
+  'declined', 'expired', 'held-below-threshold', 'unmatched'
 ];
 
 // Column layouts of the token-tracked tabs.
@@ -128,7 +134,7 @@ const DEFAULT_SETTINGS = [
   ['allow_same_institution', 'FALSE', 'TRUE bypasses the same-institution filter (§6.7)'],
   ['consumer_email_domains', 'gmail.com, outlook.com, hotmail.com, yahoo.com, icloud.com, proton.me, protonmail.com', 'Domains ignored by the shared-domain heuristic'],
   ['match_threshold_percent', 50, 'Below this, pair is written as held-below-threshold (§7)'],
-  ['seniority_buffer_pct', 20, 'An earlier-applied mentee keeps a contested mentor unless a later mentee beats their fit by more than this many points'],
+  ['seniority_buffer_pct', 20, 'Unused since cross-optimized matching (kept so old installs keep their row): exact-score ties now go to the earlier applicant automatically'],
   ['auto_send_compacts', 'FALSE', 'FALSE = committee reviews each proposed pair and sets admin-approved by hand (review period). TRUE = proposed pairs are auto-approved and compacts go out the same night'],
   ['compact_expiry_days', 14, 'Unsigned compacts expire after this many days: non-signers park as unresponsive, signers return to the pool'],
   ['meeting_check_after_days', 14, 'Days after the introduction to send the one-click were-you-able-to-meet check'],
@@ -271,7 +277,8 @@ function generateMatchesFromMenu() {
   notify_(
     'Matching complete. Proposals written: ' + result.written +
     ' (held below threshold: ' + result.held +
-    '). Pool: ' + result.mentees + ' mentee(s), ' + result.mentors + ' mentor(s).');
+    '). Unmatched in pool: ' + result.unmatched +
+    '. Pool: ' + result.mentees + ' mentee(s), ' + result.mentors + ' mentor(s).');
 }
 
 function sendDigestFromMenu() {
@@ -286,8 +293,8 @@ function sendDigestFromMenu() {
 //      the pool with an email; non-signers parked as 'unresponsive')
 //   3. lifecycle: compacts out for admin-approved pairs, activation + intro
 //      email when both have signed, reminders, stall detection, surveys
-//   4. generate fresh matches: ONE best-fit pair per mentee (earlier
-//      applicants keep a contested mentor unless beaten by >buffer points)
+//   4. generate fresh matches: cross-optimized over the whole pool - one
+//      unique pair per mentee, mentors capped at min(mentor_slots, 2)
 //   5. if auto_send_compacts is TRUE: auto-approve the fresh pairs and send
 //      their compacts immediately; otherwise they wait as 'proposed' for
 //      the committee to set admin-approved (review period)
@@ -364,7 +371,7 @@ function readApplicants() {
       row: r + 1,
       timestamp: get('timestamp'),
       role: get('role').toLowerCase(),
-      name: get('full_name'),
+      name: properName_(get('full_name')),
       email: email,
       affiliation: get('affiliation'),
       timezone: get('timezone'),
@@ -503,10 +510,14 @@ function institutionConflict(a, b, settings) {
 
 /* ---------------- Match generation (§6.5-6.6, §7) ---------------- */
 
+// below_by_pts (appended last so older sheets migrate in place): for
+// held-below-threshold rows, how many percentage points the pair falls
+// short of match_threshold_percent. Blank on proposed rows.
 const MATCH_HEADERS = [
   'generated_at', 'mentee_email', 'mentee_name', 'mentor_email', 'mentor_name',
   'score_total_pct', 'score_topic', 'score_focus', 'offset_delta_hours',
-  'institution_flag', 'status', 'committee_notes', 'pair_key', 'match_start'
+  'institution_flag', 'status', 'committee_notes', 'pair_key', 'match_start',
+  'below_by_pts'
 ];
 
 function generateMatches() {
@@ -545,7 +556,7 @@ function generateMatches() {
     });
     const mentors = applicants.filter(function (a) {
       return a.role === 'mentor' && a.status === 'accepted' && !neverMatch.banned[a.email] &&
-        (a.slots - (slotUse[a.email] || 0)) > 0;
+        (Math.min(a.slots, 2) - (slotUse[a.email] || 0)) > 0;
     });
 
     const now = new Date().toISOString();
@@ -554,13 +565,14 @@ function generateMatches() {
 
     // Score every eligible pair once.
     const allPairs = [];
+    const takenMentees = {};   // already in a slot-consuming match
     mentees.forEach(function (mentee) {
       // A mentee with a slot-consuming match is already taken care of.
       const menteeTaken = preserved.some(function (r) {
         return String(r[MATCH_HEADERS.indexOf('mentee_email')]).toLowerCase() === mentee.email &&
           SLOT_CONSUMING_STATUSES.indexOf(String(r[statusCol]).trim().toLowerCase()) !== -1;
       });
-      if (menteeTaken) return;
+      if (menteeTaken) { takenMentees[mentee.email] = true; return; }
 
       const window = localityWindow(mentee, settings);
       mentors.forEach(function (mentor) {
@@ -582,44 +594,85 @@ function generateMatches() {
       });
     });
 
-    const proposalRow = function (c, status) {
+    const proposalRow = function (c, status, belowBy) {
       return [
         now, c.mentee.email, c.mentee.name, c.mentor.email, c.mentor.name,
         c.pct, round2(c.sTopic), round2(c.sFocus),
         c.delta === null ? 'unknown' : c.delta,
         c.conflict ? 'FLAG' : '',
-        status, '', c.pairKey, ''
+        status, '', c.pairKey, '',
+        belowBy === undefined ? '' : belowBy
       ];
     };
 
-    // One-to-one assignment: repeatedly take the best remaining pair, but
-    // let an EARLIER-applied mentee take that mentor when their own fit is
-    // within seniority_buffer_pct points of it. One match per mentee; each
-    // assignment consumes one mentor slot.
-    const assigned = assignOneToOne_(
+    // Cross-optimized assignment (min-cost max-flow): maximize the number
+    // of mentees matched, then total fit across the whole pool. Exactly one
+    // row per mentee; mentor capacity = min(mentor_slots, 2) minus slots
+    // already consumed by preserved pairs. Exact-score ties go to the
+    // earlier-applied mentee.
+    const remaining = {};
+    mentors.forEach(function (m) {
+      remaining[m.email] = Math.min(m.slots, 2) - (slotUse[m.email] || 0);
+    });
+    const assigned = assignGlobal_(
       allPairs.filter(function (p) { return p.pct >= settings.match_threshold_percent; }),
-      slotUse, settings.seniority_buffer_pct);
+      remaining);
     assigned.forEach(function (c) { proposals.push(proposalRow(c, 'proposed')); });
 
-    // Below-threshold pairs: write the top few per unassigned mentee so the
-    // committee can hand-pick from them (§7 manual below-threshold matches).
+    // Below-threshold mentees: each unassigned mentee gets ONE row - their
+    // best remaining option against leftover mentor capacity (also
+    // cross-optimized), so no mentor or mentee repeats. below_by_pts shows
+    // how far it falls short, for easy hand-promotion calls (§7).
     const assignedMentees = {};
-    assigned.forEach(function (c) { assignedMentees[c.mentee.email] = true; });
-    const heldByMentee = {};
-    allPairs.forEach(function (p) {
-      if (p.pct >= settings.match_threshold_percent) return;
-      if (assignedMentees[p.mentee.email]) return;
-      if (!heldByMentee[p.mentee.email]) heldByMentee[p.mentee.email] = [];
-      heldByMentee[p.mentee.email].push(p);
+    assigned.forEach(function (c) {
+      assignedMentees[c.mentee.email] = true;
+      remaining[c.mentor.email] -= 1;
     });
-    Object.keys(heldByMentee).forEach(function (email) {
-      heldByMentee[email]
-        .sort(function (a, b) { return b.pct - a.pct; })
-        .slice(0, 3)
-        .forEach(function (p) {
-          held++;
-          proposals.push(proposalRow(p, 'held-below-threshold'));
-        });
+    assignGlobal_(
+      allPairs.filter(function (p) {
+        return p.pct < settings.match_threshold_percent && !assignedMentees[p.mentee.email];
+      }),
+      remaining
+    ).forEach(function (p) {
+      held++;
+      proposals.push(proposalRow(p, 'held-below-threshold',
+        settings.match_threshold_percent - p.pct));
+    });
+
+    // Pool visibility: one 'unmatched' row per accepted person who got no
+    // fresh pair this run, with the reason in committee_notes, so Proposed
+    // Matches reports the WHOLE pool - not just the pairs. These rows are
+    // informational and regenerate every run like proposed/held rows do.
+    const inFreshRow = {};
+    proposals.forEach(function (p) {
+      if (p[1]) inFreshRow[String(p[1]).toLowerCase()] = true;   // mentee_email
+      if (p[3]) inFreshRow[String(p[3]).toLowerCase()] = true;   // mentor_email
+    });
+    let unmatchedCount = 0;
+    const unmatchedRow = function (a, note) {
+      unmatchedCount++;
+      return [
+        now,
+        a.role === 'mentee' ? a.email : '', a.role === 'mentee' ? a.name : '',
+        a.role === 'mentor' ? a.email : '', a.role === 'mentor' ? a.name : '',
+        '', '', '', '', '',
+        'unmatched', note, '', '', ''
+      ];
+    };
+    mentees.forEach(function (a) {
+      if (takenMentees[a.email] || inFreshRow[a.email]) return;
+      const hadCandidates = allPairs.some(function (p) { return p.mentee.email === a.email; });
+      proposals.push(unmatchedRow(a, hadCandidates
+        ? 'mentee waiting: every compatible mentor is already at capacity'
+        : 'mentee waiting: no compatible mentors (time zone, institution, or never-match filters)'));
+    });
+    mentors.forEach(function (a) {
+      if (inFreshRow[a.email]) return;
+      const open = remaining[a.email] || 0;
+      if (open <= 0) return;   // capacity consumed by preserved pairs
+      proposals.push(unmatchedRow(a,
+        'mentor waiting: ' + open + ' of ' + Math.min(a.slots, 2) +
+        ' slot(s) open, no mentee paired to them this run'));
     });
 
     // Rewrite the sheet: header + preserved + fresh proposals.
@@ -633,7 +686,8 @@ function generateMatches() {
     sheet.setFrozenRows(1);
 
     return {
-      written: proposals.length, held: held,
+      written: proposals.length - unmatchedCount, held: held,
+      unmatched: unmatchedCount,
       mentees: mentees.length, mentors: mentors.length,
       applicants: applicants, preserved: preserved, proposals: proposals,
       settings: settings
@@ -645,46 +699,105 @@ function generateMatches() {
 
 function round2(x) { return Math.round(x * 100) / 100; }
 
-// Greedy one-to-one assignment with an application-date courtesy: take the
-// highest-scoring remaining pair, then hand that mentor to the EARLIEST-
-// applied unassigned mentee whose own fit with them is within bufferPct
-// points of that top score. A later applicant only jumps the queue by
-// beating the earlier one's fit by more than the buffer.
-function assignOneToOne_(pairs, existingSlotUse, bufferPct) {
-  const slotUse = {};
-  Object.keys(existingSlotUse || {}).forEach(function (k) { slotUse[k] = existingSlotUse[k]; });
-  const pool = pairs.filter(function (p) {
-    return (slotUse[p.mentor.email] || 0) < p.mentor.slots;
+// Globally optimal mentee->mentor assignment, replacing the old sequential
+// greedy. Min-cost max-flow on the bipartite pool: PRIMARY objective is to
+// match as many mentees as possible, SECONDARY is to maximize total fit
+// among such matchings - so a mentee never "steals" a mentor when an
+// alternative arrangement would have matched both. Capacities: 1 per
+// mentee, remainingByMentor[email] per mentor (<= 2 program-wide). Exact-
+// score ties break toward the earlier-applied mentee via an epsilon cost
+// too small to ever outweigh a real score difference.
+function assignGlobal_(pairs, remainingByMentor) {
+  if (!pairs.length) return [];
+  const menteeIdx = {}, mentorIdx = {}, mentees = [], mentors = [];
+  pairs.forEach(function (p) {
+    if (!(p.mentee.email in menteeIdx)) { menteeIdx[p.mentee.email] = mentees.length; mentees.push(p.mentee); }
+    if (!(p.mentor.email in mentorIdx)) { mentorIdx[p.mentor.email] = mentors.length; mentors.push(p.mentor); }
   });
-  const appliedAt = function (p) {
-    const t = new Date(p.mentee.timestamp).getTime();
-    return isNaN(t) ? Number.MAX_VALUE : t;
+  const N = 2 + mentees.length + mentors.length;
+  const S = 0, T = N - 1;
+  const menteeNode = function (i) { return 1 + i; };
+  const mentorNode = function (j) { return 1 + mentees.length + j; };
+
+  // Edge arrays; e^1 is always e's reverse edge.
+  const to = [], cap = [], cost = [], nxt = [], head = [];
+  for (let n = 0; n < N; n++) head.push(-1);
+  const addEdge = function (u, v, c, w) {
+    to.push(v); cap.push(c); cost.push(w); nxt.push(head[u]); head[u] = to.length - 1;
+    to.push(u); cap.push(0); cost.push(-w); nxt.push(head[v]); head[v] = to.length - 1;
   };
-  const assigned = [];
-  while (pool.length) {
-    let best = pool[0];
-    pool.forEach(function (p) { if (p.pct > best.pct) best = p; });
-    const mentorEmail = best.mentor.email;
-    let winner = best;
-    pool.forEach(function (p) {
-      if (p.mentor.email !== mentorEmail) return;
-      if (p.pct < best.pct - bufferPct) return;
-      if (appliedAt(p) < appliedAt(winner) ||
-          (appliedAt(p) === appliedAt(winner) && p.pct > winner.pct)) {
-        winner = p;
-      }
-    });
-    assigned.push(winner);
-    slotUse[mentorEmail] = (slotUse[mentorEmail] || 0) + 1;
-    const mentorFull = slotUse[mentorEmail] >= winner.mentor.slots;
-    for (let i = pool.length - 1; i >= 0; i--) {
-      if (pool[i].mentee.email === winner.mentee.email ||
-          (mentorFull && pool[i].mentor.email === mentorEmail)) {
-        pool.splice(i, 1);
+
+  // Application-order ranks for the tie-break epsilon.
+  const order = mentees.map(function (_, i) { return i; }).sort(function (a, b) {
+    const ta = new Date(mentees[a].timestamp).getTime() || 0;
+    const tb = new Date(mentees[b].timestamp).getTime() || 0;
+    return ta - tb;
+  });
+  const tieRank = {};
+  order.forEach(function (idx, rank) { tieRank[idx] = rank; });
+
+  mentees.forEach(function (_, i) { addEdge(S, menteeNode(i), 1, 0); });
+  mentors.forEach(function (m, j) {
+    const rem = remainingByMentor[m.email] || 0;
+    if (rem > 0) addEdge(mentorNode(j), T, rem, 0);
+  });
+  // Cost scale: 1 fit point = 100000 units; the per-edge tie epsilon stays
+  // under ~1000 total across any solution, so it can never flip a choice
+  // that differs by a real point.
+  const pairByEdge = {};
+  pairs.forEach(function (p) {
+    const i = menteeIdx[p.mentee.email], j = mentorIdx[p.mentor.email];
+    pairByEdge[to.length] = p;
+    addEdge(menteeNode(i), mentorNode(j), 1, (100 - p.pct) * 100000 + tieRank[i]);
+  });
+
+  // Successive shortest augmenting paths (SPFA). All costs >= 0 and the
+  // graph is tiny (pool-sized), so this is instant at our scale.
+  for (;;) {
+    const dist = [], inQueue = [], prevEdge = [];
+    for (let n = 0; n < N; n++) { dist.push(Infinity); inQueue.push(false); prevEdge.push(-1); }
+    dist[S] = 0;
+    const queue = [S]; inQueue[S] = true;
+    while (queue.length) {
+      const u = queue.shift(); inQueue[u] = false;
+      for (let e = head[u]; e !== -1; e = nxt[e]) {
+        if (cap[e] > 0 && dist[u] + cost[e] < dist[to[e]]) {
+          dist[to[e]] = dist[u] + cost[e];
+          prevEdge[to[e]] = e;
+          if (!inQueue[to[e]]) { inQueue[to[e]] = true; queue.push(to[e]); }
+        }
       }
     }
+    if (dist[T] === Infinity) break;
+    let v = T;             // augment by 1 (every mentee edge has capacity 1)
+    while (v !== S) {
+      const e = prevEdge[v];
+      cap[e] -= 1; cap[e ^ 1] += 1;
+      v = to[e ^ 1];
+    }
   }
-  return assigned;
+
+  const chosen = [];
+  Object.keys(pairByEdge).forEach(function (k) {
+    const e = Number(k);
+    if (cap[e] === 0) chosen.push(pairByEdge[e]);   // capacity used = picked
+  });
+  return chosen;
+}
+
+// Title-case names that arrive ALL CAPS or all lowercase, so generated
+// emails never shout ("NHUNG DINH" -> "Nhung Dinh", "o'brien" ->
+// "O'Brien", "JEAN-LUC" -> "Jean-Luc"). Mixed-case names are left exactly
+// as typed, so "McLean" and "van der Berg" survive untouched.
+function properName_(raw) {
+  const s = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!s) return s;
+  const hasLower = /[a-zà-öø-ÿ]/.test(s);
+  const hasUpper = /[A-ZÀ-ÖØ-Þ]/.test(s);
+  if (hasLower && hasUpper) return s;
+  return s.toLowerCase().replace(
+    /(^|[\s\-'])([a-zà-öø-ÿ])/g,
+    function (m, sep, ch) { return sep + ch.toUpperCase(); });
 }
 
 /* ---------------- Committee digest (§7) ---------------- */
@@ -723,6 +836,10 @@ function sendCommitteeDigest(result, extra) {
   lines.push('Fresh proposals written tonight: ' + result.written +
              (result.held ? ' (' + result.held + ' held below the ' +
               settings.match_threshold_percent + '% threshold)' : ''));
+  if (result.unmatched) {
+    lines.push('Still unmatched in the pool: ' + result.unmatched +
+      ' - listed as "unmatched" rows in Proposed Matches, with the reason.');
+  }
   if (submitted.length) {
     lines.push('');
     lines.push('AWAITING REVIEW (' + submitted.length + ') - set status to accepted/declined:');
@@ -772,6 +889,18 @@ function sendCommitteeDigest(result, extra) {
     result.proposals.forEach(function (p) {
       if (String(p[10]) !== 'proposed') return;
       lines.push('  - ' + p[2] + ' <-> ' + p[4] + ' (' + p[5] + '% fit)');
+    });
+  }
+  const heldRows = (result.proposals || []).filter(function (p) {
+    return String(p[10]) === 'held-below-threshold';
+  });
+  if (heldRows.length) {
+    lines.push('');
+    lines.push('HELD BELOW THE ' + settings.match_threshold_percent +
+      '% THRESHOLD - best available option per unmatched mentee; set a row to admin-approved to hand-promote it:');
+    heldRows.forEach(function (p) {
+      lines.push('  - ' + p[2] + ' <-> ' + p[4] + ' (' + p[5] + '% fit, ' +
+        p[14] + ' pts short)');
     });
   }
   const exp = extra.expiry || {};
@@ -922,7 +1051,7 @@ function retireMatchedFromPool_() {
     const hit = consuming[email];
     if (!hit) continue;
     const role = String(values[i][cRole] || '').toLowerCase();
-    const slots = Number(values[i][cSlots]) || 1;
+    const slots = Math.min(Number(values[i][cSlots]) || 1, 2);  // program cap: 2
     // Mentors keep pooling until full; mentees retire on their first pair.
     const full = role === 'mentor' ? hit.partners.length >= slots : true;
     const allActive = hit.statuses.every(function (s) { return s === 'active'; });

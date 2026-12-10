@@ -19,7 +19,15 @@
    DAILY USE (one-to-one flow)
    - New applications arrive with a blank status (= "submitted").
    - The committee reviews each row and sets status to `accepted`
-     (or `declined` / `withdrawn`). Only accepted applicants are matched.
+     (or `declined` / `withdrawn` / `ineligible`). Only accepted
+     applicants are matched.
+   - `ineligible` is the final-pass status for applicants without a full
+     ISEV membership (Junior or Senior) in good standing. Setting it does
+     two things on the NEXT pipeline run: the person is excluded from
+     matching, and they get a one-time explanatory email (stamped in
+     `ineligible_emailed_at`) inviting them to reapply in a future cycle
+     once they are a member in good standing. Nothing is sent until an
+     admin sets the status by hand.
    - The engine cross-optimizes the whole pool each run: every mentee gets
      at most ONE mentor, every mentor takes at most min(mentor_slots, 2)
      mentees, and the assignment maximizes total fit across all pairs
@@ -91,7 +99,8 @@ const PRESERVED_MATCH_STATUSES = [
 // Dropdown-chip option lists, applied as data validation by setup.
 const APPLICANT_STATUS_OPTIONS = [
   'submitted', 'accepted', 'unresponsive',
-  'matched-pending', 'matched', 'graduated', 'declined', 'withdrawn'
+  'matched-pending', 'matched', 'graduated', 'declined', 'withdrawn',
+  'ineligible'
 ];
 const MATCH_STATUS_OPTIONS = [
   'proposed', 'admin-approved', 'compact-sent',
@@ -152,7 +161,7 @@ function setupMentorshipSystem() {
 
   // 1. status + matched_with + pool_entered_at columns on Applications
   const apps = ss.getSheets()[APPLICATIONS_SHEET_INDEX];
-  ['status', 'matched_with', 'pool_entered_at', 'flags'].forEach(function (col) {
+  ['status', 'matched_with', 'pool_entered_at', 'flags', 'ineligible_emailed_at'].forEach(function (col) {
     const headers = apps.getRange(1, 1, 1, apps.getLastColumn()).getValues()[0];
     if (headers.indexOf(col) === -1) {
       apps.getRange(1, apps.getLastColumn() + 1).setValue(col);
@@ -303,12 +312,77 @@ function nightlyMatchRun() {
   poolBookkeeping_();
   const retired = retireMatchedFromPool_();
   const expiry = resolveExpiredCompacts_();
+  const ineligibleSent = sendIneligibilityEmails_();
   const lifecycle = progressLifecycle_();
   const result = generateMatches();
   const auto = maybeAutoApprove_(result);
   sendCommitteeDigest(result, {
-    retired: retired, expiry: expiry, lifecycle: lifecycle, auto: auto
+    retired: retired, expiry: expiry, lifecycle: lifecycle, auto: auto,
+    ineligibleSent: ineligibleSent
   });
+}
+
+// Final-pass ineligibility notices. An admin setting an applicant's status
+// to 'ineligible' (full ISEV membership - Junior or Senior - could not be
+// confirmed) is the trigger: NOTHING is sent until that status is set by
+// hand, and the email goes out on the next pipeline run, the same run that
+// sends compacts for freshly approved pairs. Send-once: the first send
+// stamps ineligible_emailed_at; one email per address even when the person
+// has several rows (mentor+mentee, repeat applications) - sibling rows are
+// stamped together. A failed send leaves the row unstamped so it retries
+// on the next run.
+function sendIneligibilityEmails_() {
+  const apps = SpreadsheetApp.getActiveSpreadsheet().getSheets()[APPLICATIONS_SHEET_INDEX];
+  if (apps.getLastRow() < 2) return [];
+  const values = apps.getDataRange().getValues();
+  const headers = values[0].map(String);
+  const cEmail = headers.indexOf('email'), cStatus = headers.indexOf('status'),
+        cName = headers.indexOf('full_name'), cStamp = headers.indexOf('ineligible_emailed_at');
+  if (cEmail === -1 || cStatus === -1 || cStamp === -1) return [];
+
+  // Any row already stamped covers every row with the same email.
+  const alreadySent = {};
+  for (let i = 1; i < values.length; i++) {
+    const email = String(values[i][cEmail] || '').trim().toLowerCase();
+    if (email && String(values[i][cStamp] || '')) alreadySent[email] = true;
+  }
+
+  const sent = [];
+  const now = new Date().toISOString();
+  for (let i = 1; i < values.length; i++) {
+    if (String(values[i][cStatus] || '').trim().toLowerCase() !== 'ineligible') continue;
+    const email = String(values[i][cEmail] || '').trim().toLowerCase();
+    if (!email || String(values[i][cStamp] || '')) continue;
+    if (!alreadySent[email]) {
+      const name = properName_(String(values[i][cName] || '')) || 'there';
+      try {
+        sendMail_(email,
+          MENTORSHIP_PROGRAM + ' - your application and ISEV membership',
+          'Hi ' + name + ',\n\n' +
+          'Thank you for applying to the ' + MENTORSHIP_PROGRAM + ' - we really ' +
+          'appreciate your interest.\n\n' +
+          'Participation in the program requires a full ISEV membership (Junior ' +
+          'or Senior) in good standing. When we checked applications against the ' +
+          'ISEV membership records we were unable to confirm one for you, so we ' +
+          'cannot include your application in the current cycle. Please note ' +
+          'that an SNEV membership on its own, or a lapsed ISEV membership, ' +
+          'does not qualify.\n\n' +
+          'We would be happy to consider your application in a future cycle: ' +
+          'once you hold a full ISEV membership in good standing, simply apply ' +
+          'again in the next application window. Eligibility details and program ' +
+          'information are here:\n' + MENTORSHIP_SITE_URL + '\n\n' +
+          'If you believe this is a mistake - for example you joined or renewed ' +
+          'recently - just reply to this email and we will gladly recheck.\n\n' +
+          '- The ISEV-SNEV Mentorship Committee');
+        alreadySent[email] = true;
+        sent.push(email);
+      } catch (err) {
+        continue;   // no stamp -> retried next run; failure visible in executions log
+      }
+    }
+    apps.getRange(i + 1, cStamp + 1).setValue(now);
+  }
+  return sent;
 }
 
 // Review-period gate: while auto_send_compacts is FALSE, fresh pairs sit as
@@ -796,7 +870,7 @@ function properName_(raw) {
   const hasUpper = /[A-ZÀ-ÖØ-Þ]/.test(s);
   if (hasLower && hasUpper) return s;
   return s.toLowerCase().replace(
-    /(^|[\s\-'])([a-zà-öø-ÿ])/g,
+    /(^|[\s\-'.])([a-zà-öø-ÿ])/g,
     function (m, sep, ch) { return sep + ch.toUpperCase(); });
 }
 
@@ -842,7 +916,7 @@ function sendCommitteeDigest(result, extra) {
   }
   if (submitted.length) {
     lines.push('');
-    lines.push('AWAITING REVIEW (' + submitted.length + ') - set status to accepted/declined:');
+    lines.push('AWAITING REVIEW (' + submitted.length + ') - set status to accepted/declined/ineligible:');
     submitted.forEach(function (a) {
       lines.push('  - ' + a.role + ': ' + a.name + ' <' + a.email + '>' +
         (a.flags ? '  *** ' + a.flags + ' ***' : ''));
@@ -890,6 +964,11 @@ function sendCommitteeDigest(result, extra) {
       if (String(p[10]) !== 'proposed') return;
       lines.push('  - ' + p[2] + ' <-> ' + p[4] + ' (' + p[5] + '% fit)');
     });
+  }
+  if ((extra.ineligibleSent || []).length) {
+    lines.push('');
+    lines.push('INELIGIBILITY NOTICES SENT (admin set status to ineligible; emailed once, stamped in ineligible_emailed_at):');
+    extra.ineligibleSent.forEach(function (e) { lines.push('  - ' + e); });
   }
   const heldRows = (result.proposals || []).filter(function (p) {
     return String(p[10]) === 'held-below-threshold';
@@ -950,7 +1029,8 @@ function sendCommitteeDigest(result, extra) {
     (life.activated || []).length || (life.reminders || []).length ||
     (life.stalled || []).length || (life.surveysSent || []).length ||
     (extra.retired || []).length || auto.approved.length ||
-    (exp.returned || []).length || (exp.unresponsive || []).length;
+    (exp.returned || []).length || (exp.unresponsive || []).length ||
+    (extra.ineligibleSent || []).length;
   if (!result.written && !submitted.length && !poolWaiting.length &&
       !unresponsiveParked.length && !lifecycleNews) return;
 
